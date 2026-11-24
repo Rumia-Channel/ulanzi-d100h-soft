@@ -7,7 +7,7 @@
 //! (command, seqnum, devid, direction, ep) plus a variable payload.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -200,6 +200,16 @@ async fn urb_loop(socket: TcpStream, device: SpeedEditor) -> io::Result<()> {
     let (urb_tx, mut urb_rx) = mpsc::unbounded_channel::<Urb>();
 
     let reader = tokio::spawn(async move {
+        // ULANZI_USBIP_PCAP: append every OUT payload as one hex line
+        // for firmware-update plateau analysis. A missing path or an
+        // open failure just disables capture.
+        let mut pcap = std::env::var_os("ULANZI_USBIP_PCAP").and_then(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()
+        });
         loop {
             let mut header = [0u8; 48];
             match read.read_exact(&mut header).await {
@@ -214,6 +224,18 @@ async fn urb_loop(socket: TcpStream, device: SpeedEditor) -> io::Result<()> {
                     if direction == DIR_OUT && len > 0 && read.read_exact(&mut payload).await.is_err() {
                         eprintln!("urb reader payload err seq={seqnum}");
                         return;
+                    }
+                    if direction == DIR_OUT && len > 0 {
+                        if let Some(file) = pcap.as_mut() {
+                            let mut line = format!("OUT seq={seqnum} ep={ep} len={len}");
+                            for b in &payload {
+                                line.push_str(&format!(" {b:02x}"));
+                            }
+                            line.push('\n');
+                            // Capture is best-effort: a full/locked disk
+                            // must never break the emulated device.
+                            let _ = file.write_all(line.as_bytes());
+                        }
                     }
                     if urb_tx.send(Urb::Submit { seqnum, direction, ep, setup, payload }).is_err() {
                         return;
