@@ -6,13 +6,17 @@
 //! OP_REQ_IMPORT handshake, each packet is a 48-byte header
 //! (command, seqnum, devid, direction, ep) plus a variable payload.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep_until};
 
-use crate::device::{ControlReply, PID, SpeedEditor, VID};
+use crate::device::{ControlReply, INTERRUPT_INTERVAL_MS, PID, SpeedEditor, VID};
+
+const INTERRUPT_INTERVAL: Duration = Duration::from_millis(INTERRUPT_INTERVAL_MS as u64);
 
 const USBIP_VERSION: u16 = 0x0111;
 
@@ -29,7 +33,6 @@ const RET_SUBMIT: u32 = 3;
 const RET_UNLINK: u32 = 4;
 const ST_OK: u32 = 0;
 const ST_STALL: u32 = 0x01;
-const ST_NODEV: u32 = 0x04;
 const ST_DEV_BUSY: u32 = 0x06;
 
 const DIR_OUT: u32 = 0;
@@ -123,15 +126,22 @@ async fn serve_connection(socket: TcpStream, device: SpeedEditor) -> io::Result<
             OP_REQ_IMPORT => {
                 let mut busid = [0u8; BUS_ID_SIZE];
                 socket.read_exact(&mut busid).await?;
+                if !device.attach() {
+                    send_op_reply(&mut socket, code, ST_DEV_BUSY).await?;
+                    return Ok(());
+                }
                 let mut out = Vec::with_capacity(320);
                 out.extend_from_slice(&USBIP_VERSION.to_be_bytes());
                 out.extend_from_slice(&OP_REP_IMPORT.to_be_bytes());
                 out.extend_from_slice(&ST_OK.to_be_bytes());
                 out.extend_from_slice(&encode_device_info());
-                socket.write_all(&out).await?;
-                eprintln!("usbip: 1-1 imported");
-                device.attach();
-                let result = urb_loop(socket, device.clone()).await;
+                let result = match socket.write_all(&out).await {
+                    Ok(()) => {
+                        eprintln!("usbip: 1-1 imported");
+                        urb_loop(socket, device.clone()).await
+                    }
+                    Err(error) => Err(error),
+                };
                 eprintln!("usbip: urb loop exited: {result:?}");
                 device.detach();
                 return result;
@@ -253,18 +263,31 @@ async fn urb_loop(socket: TcpStream, device: SpeedEditor) -> io::Result<()> {
         }
     });
 
-    // Parked interrupt-IN URBs: seqnum -> true
-    let mut pending_in: HashMap<u32, bool> = HashMap::new();
-    // Queue of parked IN seqnums in arrival order
-    let mut in_queue: Vec<u32> = Vec::new();
+    let mut in_queue = VecDeque::new();
+    let mut next_interrupt_at = None;
 
-    while let Some(urb) = urb_rx.recv().await {
+    loop {
+        let urb = tokio::select! {
+            urb = urb_rx.recv() => {
+                let Some(urb) = urb else { break };
+                Some(urb)
+            }
+            _ = async {
+                if let Some(deadline) = next_interrupt_at {
+                    sleep_until(deadline).await;
+                } else {
+                    device.wait_input().await;
+                }
+            }, if !in_queue.is_empty() => {
+                next_interrupt_at = None;
+                None
+            },
+        };
         match urb {
-            Urb::Submit { seqnum, direction, ep, setup, payload } => {
+            Some(Urb::Submit { seqnum, direction, ep, setup, payload }) => {
                 if direction == DIR_IN && ep != 0 {
                     // Interrupt IN: park until input arrives.
-                    pending_in.insert(seqnum, true);
-                    in_queue.push(seqnum);
+                    in_queue.push_back(seqnum);
                 } else if direction == DIR_OUT && ep == 0 {
                     // Control OUT with data stage already collected.
                     match device.control(setup, &payload) {
@@ -273,10 +296,12 @@ async fn urb_loop(socket: TcpStream, device: SpeedEditor) -> io::Result<()> {
                     }
                 } else if direction == DIR_OUT && ep != 0 {
                     // Interrupt OUT payload = raw report bytes
-                    if payload.len() >= 1 {
-                        device.control_output(&payload);
-                    }
-                    write_ret_submit(&mut write, seqnum, 0, &[]).await?;
+                    let status = if device.control_output(&payload) {
+                        ST_OK
+                    } else {
+                        ST_STALL
+                    };
+                    write_ret_submit(&mut write, seqnum, status, &[]).await?;
                 } else {
                     // Control IN (ep 0, dir in). wLength caps the reply:
                     // sending more than the host asked fails the URB.
@@ -294,52 +319,31 @@ async fn urb_loop(socket: TcpStream, device: SpeedEditor) -> io::Result<()> {
                     }
                 }
             }
-            Urb::Unlink { seqnum, target } => {
-                let had = pending_in.remove(&target).is_some();
+            Some(Urb::Unlink { seqnum, target }) => {
+                let before = in_queue.len();
                 in_queue.retain(|&s| s != target);
                 // RET_UNLINK (0x04): -ECONNRESET when we actually cancelled
                 let mut out = Vec::with_capacity(48);
                 let mut h = [0u8; 48];
                 h[0..4].copy_from_slice(&RET_UNLINK.to_be_bytes());
                 h[4..8].copy_from_slice(&seqnum.to_be_bytes());
-                let st: u32 = if had { (-104i32) as u32 } else { 0 };
+                let st: u32 = if in_queue.len() < before { (-104i32) as u32 } else { 0 };
                 h[0x14..0x18].copy_from_slice(&st.to_be_bytes());
                 out.extend_from_slice(&h);
                 write.write_all(&out).await?;
             }
+            None => {}
         }
 
-        // Flush pending input into parked interrupt-IN URBs, oldest first
-        loop {
-            if in_queue.is_empty() {
-                break;
-            }
-            let Some(report) = device.take_input_report() else {
-                break;
-            };
-            let seq = in_queue.remove(0);
-            pending_in.remove(&seq);
+        // VHCI can resubmit immediately; model the full-speed endpoint's bInterval
+        // so a spinning wheel integrates over a USB poll rather than a TCP round trip.
+        if next_interrupt_at.is_none()
+            && let Some(&seq) = in_queue.front()
+            && let Some(report) = device.take_input_report()
+        {
+            in_queue.pop_front();
             write_ret_submit(&mut write, seq, 0, &report).await?;
-        }
-
-        // If URBs are parked but no input yet, wait briefly for more
-        // without blocking the read side (reader keeps running).
-        if !in_queue.is_empty() {
-            tokio::select! {
-                _ = device.wait_input() => {}
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
-            }
-            loop {
-                if in_queue.is_empty() {
-                    break;
-                }
-                let Some(report) = device.take_input_report() else {
-                    break;
-                };
-                let seq = in_queue.remove(0);
-                pending_in.remove(&seq);
-                write_ret_submit(&mut write, seq, 0, &report).await?;
-            }
+            next_interrupt_at = Some(Instant::now() + INTERRUPT_INTERVAL);
         }
     }
 
@@ -350,6 +354,136 @@ async fn urb_loop(socket: TcpStream, device: SpeedEditor) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::{sleep, timeout};
+
+    fn in_submit(seq: u32, ep: u32, length: u32, setup: [u8; 8]) -> [u8; 48] {
+        let mut header = [0; 48];
+        header[..4].copy_from_slice(&CMD_SUBMIT.to_be_bytes());
+        header[4..8].copy_from_slice(&seq.to_be_bytes());
+        header[12..16].copy_from_slice(&DIR_IN.to_be_bytes());
+        header[16..20].copy_from_slice(&ep.to_be_bytes());
+        header[24..28].copy_from_slice(&length.to_be_bytes());
+        header[40..48].copy_from_slice(&setup);
+        header
+    }
+
+    #[tokio::test]
+    async fn only_one_usbip_client_can_consume_device_input() {
+        timeout(Duration::from_secs(3), async {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let device = SpeedEditor::new();
+            let mut request = [0; 8 + BUS_ID_SIZE];
+            request[..2].copy_from_slice(&USBIP_VERSION.to_be_bytes());
+            request[2..4].copy_from_slice(&OP_REQ_IMPORT.to_be_bytes());
+            request[8..8 + BUS_ID.len()].copy_from_slice(BUS_ID);
+
+            let mut first = TcpStream::connect(addr).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let first_server = tokio::spawn(serve_connection(socket, device.clone()));
+            first.write_all(&request).await.unwrap();
+            let mut success = [0; 320];
+            first.read_exact(&mut success).await.unwrap();
+            assert_eq!(&success[4..8], &ST_OK.to_be_bytes());
+
+            let mut second = TcpStream::connect(addr).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let second_server = tokio::spawn(serve_connection(socket, device.clone()));
+            second.write_all(&request).await.unwrap();
+            let mut busy = [0; 8];
+            second.read_exact(&mut busy).await.unwrap();
+            assert_eq!(&busy[2..4], &OP_REP_IMPORT.to_be_bytes());
+            assert_eq!(&busy[4..8], &ST_DEV_BUSY.to_be_bytes());
+            second_server.await.unwrap().unwrap();
+
+            first.write_all(&in_submit(1, 1, 13, [0; 8])).await.unwrap();
+            device.queue_jog(1);
+            let mut input = [0; 55];
+            first.read_exact(&mut input).await.unwrap();
+            assert_eq!(&input[48..], &[0x03, 0, 23, 0, 0, 0, 0xff]);
+            drop(first);
+            first_server.await.unwrap().unwrap();
+
+            let mut next = TcpStream::connect(addr).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let next_server = tokio::spawn(serve_connection(socket, device));
+            next.write_all(&request).await.unwrap();
+            next.read_exact(&mut success).await.unwrap();
+            assert_eq!(&success[4..8], &ST_OK.to_be_bytes());
+            drop(next);
+            next_server.await.unwrap().unwrap();
+        })
+        .await
+        .expect("exclusive import did not complete");
+    }
+
+    #[tokio::test]
+    async fn jog_wakes_parked_interrupt_after_idle() {
+        timeout(Duration::from_secs(3), async {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let device = SpeedEditor::new();
+            device.attach();
+            let server = tokio::spawn(urb_loop(socket, device.clone()));
+
+            client.write_all(&in_submit(1, 1, 13, [0; 8])).await.unwrap();
+            // The following descriptor reply confirms that the interrupt poll
+            // was processed. Send nothing else after that reply.
+            let descriptor_setup = [0x80, 0x06, 0, 0x01, 0, 0, 2, 0];
+            client.write_all(&in_submit(2, 0, 2, descriptor_setup)).await.unwrap();
+            let mut descriptor_reply = [0; 50];
+            client.read_exact(&mut descriptor_reply).await.unwrap();
+            assert_eq!(&descriptor_reply[4..8], &2u32.to_be_bytes());
+            assert_eq!(&descriptor_reply[48..], &[0x12, 0x01]);
+
+            sleep(Duration::from_millis(100)).await; // Past the old 50 ms wait.
+            device.queue_jog(1);
+            let mut jog_reply = [0; 55];
+            client.read_exact(&mut jog_reply).await.unwrap();
+            assert_eq!(&jog_reply[0..4], &RET_SUBMIT.to_be_bytes());
+            assert_eq!(&jog_reply[4..8], &1u32.to_be_bytes());
+            assert_eq!(&jog_reply[20..28], &[0, 0, 0, 0, 0, 0, 0, 7]);
+            assert_eq!(&jog_reply[48..], &[0x03, 0, 23, 0, 0, 0, 0xff]);
+
+            drop(client);
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .expect("parked interrupt URB did not complete after a jog detent");
+    }
+
+    #[tokio::test]
+    async fn interrupt_in_reports_observe_endpoint_interval() {
+        timeout(Duration::from_secs(3), async {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let device = SpeedEditor::new();
+            device.attach();
+            for _ in 0..4 {
+                device.tap_key(crate::SpeedEditorKey::StopPlay as u16);
+            }
+            let server = tokio::spawn(urb_loop(socket, device));
+
+            let start = Instant::now();
+            for seq in 1..=8 {
+                client.write_all(&in_submit(seq, 1, 13, [0; 8])).await.unwrap();
+            }
+            for seq in 1..=8u32 {
+                let mut reply = [0; 61];
+                client.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply[4..8], &seq.to_be_bytes());
+                let key = if seq % 2 == 1 { 0x3c } else { 0 };
+                assert_eq!(&reply[48..51], &[0x04, key, 0]);
+            }
+            assert!(start.elapsed() >= INTERRUPT_INTERVAL * 7);
+            drop(client);
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .expect("interrupt IN responses did not arrive");
+    }
 
     #[test]
     fn urb_header_roundtrip() {

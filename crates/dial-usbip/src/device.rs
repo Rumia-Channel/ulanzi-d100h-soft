@@ -22,6 +22,7 @@ use tokio::sync::Notify;
 
 pub const VID: u16 = 0x1edb;
 pub const PID: u16 = 0xda0e;
+pub(crate) const INTERRUPT_INTERVAL_MS: u8 = 10;
 
 // Serial number of the real hardware (32 hex chars, sent as an ASCII
 // string descriptor and as the body of feature report 8; settings.py
@@ -183,11 +184,13 @@ pub fn key_by_name(name: &str) -> Option<u16> {
 
 /// Jog mode byte Resolve programs via feature 5 (and output report 3).
 const RELATIVE: u8 = 0;
-/// Report-3 mode 2: Resolve's timeline-scrub mode in the wire capture
-/// (the reference enum labels it RELATIVE_FINE). Its driven step uses
-/// the physical 8192 counts/turn scale below.
+/// Relative position deltas used by Resolve for both JOG and SCRL.
 const RELATIVE_FINE: u8 = 2;
 const ABSOLUTE_DEADZERO: u8 = 3;
+const JOG_LED: u8 = 0x01;
+/// Resolve treats JOG and SCRL differently despite using the same wire mode.
+/// SpeedEditorStudio's USB captures measured about 20,500 units per JOG frame.
+const JOG_UNITS_PER_DETENT: i64 = 20_500;
 
 /// Absolute-mode wheel range on the real device: -4096..=4096 counts
 /// (half a turn at 8192 counts/turn ≈ 12 detents of 341 counts).
@@ -246,9 +249,12 @@ const FLICK_SPINUP_DETENTS: f64 = 8.0;
 /// thousands of counts per report is normal on real hardware). Above
 /// ~27 detents/s the response saturates at OMEGA_MAX.
 const DETENT_IMPULSE_PER_RATE: f64 = 156.0;
-/// Inertia time constant in seconds: once detents stop, ω decays as
-/// e^(-t/τ). 0.35s ⇒ a 40k counts/s flick coasts ~1.7 turns.
+/// Decay between arriving detents. Keep a full 150 ms of normal decay
+/// to cover the usual 60–130 ms BLE gaps during a fast turn.
 const SPIN_DOWN_TAU: f64 = 0.35;
+const COAST_GRACE_MS: u64 = 150;
+/// Stronger damping once the dial has gone quiet.
+const IDLE_SPIN_DOWN_TAU: f64 = 0.25;
 /// Wheel speed ceiling: 40k counts/s ≈ 4.9 rev/s at 8192 counts/turn —
 /// the top of the real search dial's flick range.
 const OMEGA_MAX: f64 = 40_000.0;
@@ -300,22 +306,31 @@ impl Wheel {
     /// Advance the flywheel to `now_ms`: coasting integrates position
     /// with the exact exponential-decay integral and decays ω.
     fn integrate(&mut self, now_ms: u64) {
-        let dt_ms = now_ms.saturating_sub(self.t_ms);
+        let from_ms = self.t_ms;
         self.t_ms = now_ms;
-        if self.vel == 0.0 || dt_ms == 0 {
+        if self.vel == 0.0 || now_ms <= from_ms {
             return;
         }
-        let dt_s = dt_ms as f64 / 1000.0;
-        // Exact integral of v*e^(-t/τ): pos += v₀·τ·(1 - e^(-dt/τ)).
-        let decay = (-dt_s / SPIN_DOWN_TAU).exp();
-        self.pos += self.vel * SPIN_DOWN_TAU * (1.0 - decay);
-        self.vel *= decay;
+        let idle_from_ms = self.last_detent_ms.unwrap_or(from_ms) + COAST_GRACE_MS;
+        if from_ms < idle_from_ms {
+            self.decay(now_ms.min(idle_from_ms) - from_ms, SPIN_DOWN_TAU);
+        }
+        if now_ms > idle_from_ms {
+            self.decay(now_ms - from_ms.max(idle_from_ms), IDLE_SPIN_DOWN_TAU);
+        }
         if self.vel.abs() < OMEGA_STOP {
             // Wheel parked: drop the sub-count residue so the reported
             // stream stays exactly consistent with the position.
             self.vel = 0.0;
             self.pos = self.reported_pos as f64;
         }
+    }
+
+    fn decay(&mut self, dt_ms: u64, tau: f64) {
+        // Exact integral of v*e^(-t/τ): pos += v₀·τ·(1 - e^(-dt/τ)).
+        let decay = (-(dt_ms as f64) / (1000.0 * tau)).exp();
+        self.pos += self.vel * tau * (1.0 - decay);
+        self.vel *= decay;
     }
 
     /// Detent rate (detents/s) over the last RATE_WINDOW_MS, from the
@@ -436,7 +451,7 @@ enum DfuState {
 pub struct SpeedEditorState {
     pub stage: u8,
     pub jog_mode: u8,
-    pub leds: u16,
+    pub leds: u32,
     pub jog_leds: u8,
     pub held_keys: Vec<u16>,
     pub charging: bool,
@@ -475,13 +490,13 @@ struct State {
     wheel: Wheel,
     /// Pinned test clock (ms); `None` = wall clock from `Inner::t0`.
     clock_ms: Option<u64>,
-    leds: u16,
+    leds: u32,
     jog_leds: u8,
     held: [u16; 6],
+    key_reports: VecDeque<[u16; 6]>,
     charging: bool,
     level: u8,
     battery_dirty: bool,
-    keys_dirty: bool,
     /// DFU runtime state on interface 1 (MI_01).
     dfu_state: DfuState,
     /// Next DNLOAD block number (last accepted wValue + 1).
@@ -504,13 +519,28 @@ impl Default for State {
             leds: 0,
             jog_leds: 0,
             held: [0; 6],
+            key_reports: VecDeque::new(),
             charging: false,
             level: 100,
             battery_dirty: false,
-            keys_dirty: false,
             dfu_state: DfuState::Idle,
             dfu_next_block: 0,
         }
+    }
+}
+
+impl State {
+    fn set_key(&mut self, code: u16, down: bool) -> bool {
+        if code == 0 || (down && self.held.contains(&code)) {
+            return false;
+        }
+        let current = if down { 0 } else { code };
+        let Some(slot) = self.held.iter_mut().find(|key| **key == current) else {
+            return false;
+        };
+        *slot = if down { code } else { 0 };
+        self.key_reports.push_back(self.held);
+        true
     }
 }
 
@@ -705,34 +735,23 @@ impl SpeedEditor {
         self.inner.input_ready.notify_one();
     }
 
-    /// Queue a key down/up. `down=true` presses (adds to the 6-slot held
-    /// array), `down=false` releases (removes). Emits a report on the next
-    /// host poll like the real device.
+    /// Queue a key transition and preserve its resulting state for the next poll.
     pub fn queue_key(&self, code: u16, down: bool) {
-        let mut s = self.inner.state.lock().unwrap();
-        if down {
-            if !s.held.contains(&code) {
-                if let Some(slot) = s.held.iter_mut().find(|k| **k == 0) {
-                    *slot = code;
-                }
-            }
-        } else {
-            for k in s.held.iter_mut() {
-                if *k == code {
-                    *k = 0;
-                }
-            }
+        let changed = self.inner.state.lock().unwrap().set_key(code, down);
+        if changed {
+            self.inner.input_ready.notify_one();
         }
-        s.keys_dirty = true;
-        drop(s);
-        self.inner.input_ready.notify_one();
     }
 
     /// Tap a key (press + release in one logical action): emits the two
     /// report-4 transitions back to back.
     pub fn tap_key(&self, code: u16) {
-        self.queue_key(code, true);
-        self.queue_key(code, false);
+        let mut s = self.inner.state.lock().unwrap();
+        if s.set_key(code, true) {
+            s.set_key(code, false);
+            drop(s);
+            self.inner.input_ready.notify_one();
+        }
     }
 
     /// Wake the URB loop when it is parked on an empty queue.
@@ -749,7 +768,7 @@ impl SpeedEditor {
 
     /// Build the next input report if any is pending. Returns the full
     /// report payload *including* the report ID byte, in wire order.
-    /// Consumes the queued deltas.
+    /// Consumes the next queued key state or the accumulated wheel delta.
     pub fn take_input_report(&self) -> Option<Vec<u8>> {
         let mut s = self.inner.state.lock().unwrap();
         // The real device answers post-auth battery state first.
@@ -763,11 +782,10 @@ impl SpeedEditor {
             r.push(s.level);
             return Some(r);
         }
-        if s.keys_dirty {
-            s.keys_dirty = false;
+        if let Some(held) = s.key_reports.pop_front() {
             let mut r = Vec::with_capacity(13);
             r.push(0x04);
-            for k in s.held.iter() {
+            for k in held {
                 r.extend_from_slice(&k.to_le_bytes());
             }
             // Report 4 is id + 6 keys ×2 bytes = 13 bytes (descriptor
@@ -797,8 +815,15 @@ impl SpeedEditor {
                 .round()
                 .clamp(i32::MIN as f64, i32::MAX as f64) as i64;
             let value = match s.jog_mode {
-                RELATIVE | RELATIVE_FINE => (int_pos - s.wheel.reported_pos)
-                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                RELATIVE | RELATIVE_FINE => {
+                    let delta = int_pos - s.wheel.reported_pos;
+                    let value = if s.jog_mode == RELATIVE_FINE && s.jog_leds == JOG_LED {
+                        delta * JOG_UNITS_PER_DETENT / JOG_ABS_COUNTS_PER_DETENT as i64
+                    } else {
+                        delta
+                    };
+                    value.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+                }
                 ABSOLUTE_DEADZERO if int_pos.abs() < JOG_DEADZERO as i64 => 0,
                 _ => int_pos.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
             };
@@ -808,8 +833,8 @@ impl SpeedEditor {
             // last_angle = angle: the delta base tracks emitted reports.
             s.wheel.reported_pos = int_pos;
             r.extend_from_slice(&value.to_le_bytes());
-            // Trailing flag byte, 1 on the real device (see jog.py).
-            r.push(1);
+            // The physical Speed Editor sends 0xff in USB report 3.
+            r.push(0xff);
             return Some(r);
         }
         None
@@ -983,24 +1008,27 @@ impl SpeedEditor {
         if !s.attached {
             return false;
         }
-        match data.first().copied() {
-            // Output report 3: [rid, mode, ...] wheel mode/parameters
-            Some(0x03) if data.len() >= 2 => {
-                self.set_jog_mode(&mut s, data[1]);
-                true
+        self.set_output_report(&mut s, data)
+    }
+
+    fn set_output_report(&self, s: &mut State, data: &[u8]) -> bool {
+        match data {
+            [0x02, a, b, c, d, ..] => {
+                s.leds = u32::from_le_bytes([*a, *b, *c, *d]);
+                if *JOG_DEBUG {
+                    eprintln!("[hid] key LEDs={:#010x}", s.leds);
+                }
             }
-            // Output report 4: [rid, lo, hi] key LED mask
-            Some(0x04) if data.len() >= 3 => {
-                s.leds = u16::from_le_bytes([data[1], data[2]]);
-                true
+            [0x03, mode, ..] => self.set_jog_mode(s, *mode),
+            [0x04, mask, ..] => {
+                s.jog_leds = *mask;
+                if *JOG_DEBUG {
+                    eprintln!("[hid] jog LEDs={mask:#04x}");
+                }
             }
-            // Output report 7: [rid, leds] jog wheel LEDs
-            Some(0x07) if data.len() >= 2 => {
-                s.jog_leds = data[1];
-                true
-            }
-            _ => false,
+            _ => return false,
         }
+        true
     }
 
     fn set_report(&self, rtype: u8, rid: u8, data: &[u8]) -> ControlReply {
@@ -1019,26 +1047,7 @@ impl SpeedEditor {
                 }
                 ControlReply::Data(vec![])
             }
-            // Output 0x03: Resolve writes wheel mode/parameters on the
-            // interrupt-OUT endpoint (report 3)
-            (2, 0x03) => {
-                if data.len() >= 2 {
-                    self.set_jog_mode(&mut s, data[1]);
-                }
-                ControlReply::Data(vec![])
-            }
-            // Output 0x04: key LED mask (2x u16)
-            (2, 0x04) => {
-                if data.len() >= 2 {
-                    s.leds = u16::from_le_bytes([data[1], data.get(2).copied().unwrap_or(0)]);
-                }
-                ControlReply::Data(vec![])
-            }
-            // Output 0x07: extra LED/output bytes
-            (2, 0x07) => {
-                if data.len() >= 2 {
-                    s.jog_leds = data[1];
-                }
+            (2, _) if data.first() == Some(&rid) && self.set_output_report(&mut s, data) => {
                 ControlReply::Data(vec![])
             }
             // Feature 0x06: auth state machine, ported from auth.py
@@ -1204,7 +1213,7 @@ fn configuration_descriptor() -> [u8; 86] {
         0x22, // report descriptor type
         (rdlen & 0xff) as u8, (rdlen >> 8) as u8,
         // Interrupt IN endpoint 0x81, 64B, 10ms like the real device
-        0x07, 0x05, 0x81, 0x03, 0x40, 0x00, 0x0a,
+        0x07, 0x05, 0x81, 0x03, 0x40, 0x00, INTERRUPT_INTERVAL_MS,
         // Interrupt OUT endpoint 0x01, 64B, 10ms
         0x07, 0x05, 0x01, 0x03, 0x40, 0x00, 0x0a,
     ]
@@ -1604,6 +1613,44 @@ mod tests {
         assert_eq!(r[1..3], [0x00, 0x00]);
     }
 
+    #[test]
+    fn taps_preserve_press_and_release_without_intermediate_polls() {
+        let dev = SpeedEditor::new();
+        dev.attach();
+        let key = SpeedEditorKey::StopPlay as u16;
+        dev.tap_key(key);
+        dev.tap_key(key);
+
+        for expected in [key, 0, key, 0] {
+            let mut report = [0; 13];
+            report[0] = 0x04;
+            report[1..3].copy_from_slice(&expected.to_le_bytes());
+            assert_eq!(dev.take_input_report().as_deref(), Some(report.as_slice()));
+        }
+        assert!(dev.take_input_report().is_none());
+    }
+
+    #[test]
+    fn panel_led_reports_use_separate_masks() {
+        let dev = SpeedEditor::new();
+        dev.attach();
+
+        let key_leds = u64::from_le_bytes([0x21, 0x09, 0x02, 0x02, 0x02, 0, 5, 0]);
+        let jog_leds = u64::from_le_bytes([0x21, 0x09, 0x04, 0x02, 0x02, 0, 2, 0]);
+        assert!(matches!(dev.control(key_leds, &[0x02, 0x20, 0, 0, 0x80]), ControlReply::Data(v) if v.is_empty()));
+        assert!(matches!(dev.control(jog_leds, &[0x04, 0x01]), ControlReply::Data(v) if v.is_empty()));
+        let state = dev.snapshot();
+        assert_eq!(state.leds, 0x8000_0020);
+        assert_eq!(state.jog_leds, 0x01);
+
+        assert!(dev.control_output(&[0x02, 0x10, 0, 0, 0x40]));
+        assert!(dev.control_output(&[0x04, 0x04]));
+        assert!(!dev.control_output(&[0x07, 0xff]));
+        let state = dev.snapshot();
+        assert_eq!(state.leds, 0x4000_0010);
+        assert_eq!(state.jog_leds, 0x04);
+    }
+
     /// Decode a report-3 payload: (report id, mode, value, flag).
     fn decode_jog(r: &[u8]) -> (u8, u8, i32, u8) {
         assert_eq!(r.len(), 7);
@@ -1626,7 +1673,7 @@ mod tests {
         dev.queue_jog(1);
         let r = dev.take_input_report().expect("jog report");
         let (rid, mode, val, flag) = decode_jog(&r);
-        assert_eq!((rid, mode, flag), (0x03, RELATIVE, 1));
+        assert_eq!((rid, mode, flag), (0x03, RELATIVE, 0xff));
         assert_eq!(val, 2 * JOG_COUNTS_PER_DETENT as i32);
         // Wheel at rest: no further reports.
         assert!(dev.take_input_report().is_none());
@@ -1665,7 +1712,7 @@ mod tests {
             dev.set_clock_ms(i * 10);
             dev.queue_jog(1);
         }
-        // Host polls every 8ms for the next ~3s.
+        // Keep polling after the coast should have ended to catch a long tail.
         let mut deltas = Vec::new();
         for t in (200..=3_400u64).step_by(8) {
             dev.set_clock_ms(t);
@@ -1691,7 +1738,7 @@ mod tests {
         let total: i64 = deltas.iter().map(|&d| d as i64).sum();
         assert!(total > 8192, "flick total {total} < one turn");
         assert_eq!(dev.wheel_pos() as i64, total);
-        // Wheel stopped: reports ended before the 2s window closed.
+        assert!(deltas.len() <= 250, "coast lasted more than 2 seconds");
         assert!(dev.take_input_report().is_none());
     }
 
@@ -1952,20 +1999,23 @@ mod tests {
         assert!(dev.wheel_pos().abs() <= JOG_ABS_MAX as f64);
     }
 
-    /// Report-3 mode 2 (Resolve's timeline mode) uses the absolute
-    /// physical scale too: one driven detent is 341 counts, not 23.
     #[test]
-    fn jog_mode2_uses_absolute_scale() {
+    fn mode_two_keeps_native_jog_gain_separate_from_scroll() {
         let dev = SpeedEditor::new();
         dev.attach();
         dev.set_clock_ms(0);
         dev.control_output(&[0x03, 2]);
         let _ = dev.take_input_report(); // mode-change report
-        dev.set_clock_ms(150);
-        dev.queue_jog(1);
-        let r = dev.take_input_report().expect("mode-2 report");
-        assert_eq!(decode_jog(&r).2, JOG_ABS_COUNTS_PER_DETENT as i32);
-        assert_eq!(JOG_ABS_COUNTS_PER_DETENT as i32, 341);
+
+        for (led, expected) in [(0x01, 20_500), (0x04, 341)] {
+            assert!(dev.control_output(&[0x04, led]));
+            for direction in [1, -1] {
+                dev.advance_clock_ms(650);
+                dev.queue_jog(direction);
+                let report = dev.take_input_report().expect("mode-2 report");
+                assert_eq!(decode_jog(&report), (0x03, 2, direction * expected, 0xff));
+            }
+        }
     }
 
     /// Feature report 1 is the captured init reply (not the serial)
