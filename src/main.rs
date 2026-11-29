@@ -15,6 +15,8 @@ mod usbip_ctl;
 mod web;
 
 use std::collections::VecDeque;
+use std::io;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
@@ -24,11 +26,19 @@ use state::{AppState, BleRequest, UiStatus, generate_token};
 const DEFAULT_PORT: u16 = 17771;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     let port = std::env::var("ULANZI_D100H_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_PORT);
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            report_bind_error(port, &error);
+            return ExitCode::FAILURE;
+        }
+    };
+
     let token = generate_token();
     let url = format!("http://127.0.0.1:{port}/?token={token}");
 
@@ -64,14 +74,6 @@ async fn main() {
         Err(error) => eprintln!("{error}"),
     }
 
-    // axum on loopback.
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("cannot bind 127.0.0.1:{port}: {error}");
-            return;
-        }
-    };
     let server = axum::serve(listener, web::router(app.clone()));
 
     // BLE worker + rule engine + foreground watcher.
@@ -106,4 +108,27 @@ async fn main() {
     }
     ble_task.abort();
     engine_task.abort();
+    ExitCode::SUCCESS
+}
+
+fn report_bind_error(port: u16, error: &io::Error) {
+    let message = if error.kind() == io::ErrorKind::AddrInUse {
+        format!(
+            "ポート 127.0.0.1:{port} は使用中です。\n\
+             すでに起動している場合は、タスクトレイから「終了」を選んでから再起動してください。"
+        )
+    } else {
+        format!("127.0.0.1:{port} で Web UI を起動できませんでした。\n{error}")
+    };
+    eprintln!("ulanzi-d100h-soft: {message}");
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+        let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = "ulanzi-d100h-soft — 起動エラー".encode_utf16().chain([0]).collect();
+        // Both strings are null-terminated and live until the dialog closes.
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
 }
