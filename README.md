@@ -60,7 +60,7 @@ sudo udevadm control --reload && sudo udevadm trigger /dev/uinput
 GitHub Actions で Windows / Linux をビルド検証しています (`.github/workflows/ci.yml`)。
 `v*` タグを push すると、Windows 版を Certum SimplySign で Authenticode 署名して
 GitHub Release に添付します (`.github/workflows/release.yml`)。
-署名にはリポジトリの secrets / variables が必要です。
+署名に必要な値は Environment `CodeSining` に登録してあります。
 
 - `secrets.CERTUM_USERNAME` — SimplySign ログイン ID
 - `secrets.CERTUM_OTP_URI` — TOTP seed を含む `otpauth://` URI

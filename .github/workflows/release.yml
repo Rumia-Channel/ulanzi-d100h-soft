@@ -13,6 +13,9 @@ permissions:
 jobs:
   windows-release:
     runs-on: windows-latest
+    # secrets / vars は Environment `CodeSining` 側に入っている。
+    # ジョブがこの environment を参照しないと環境 secret は読めない。
+    environment: CodeSining
     steps:
       - uses: actions/checkout@v5
 
@@ -25,10 +28,8 @@ jobs:
 
       # Rumia-Channel/windows-certum-signin @main (2026-12-06 時点の SHA 固定)。
       # 更新するときは新しい SHA に差し替える。
-      # 必要な設定:
-      #   secrets.CERTUM_USERNAME  — SimplySign のログイン ID
-      #   secrets.CERTUM_OTP_URI   — TOTP seed を含む otpauth:// URI(最重要秘密)
-      #   vars.CERTUM_KEY_ID       — Code Signing 証明書の SHA-1 thumbprint
+      # 必要な値は Environment `CodeSining` に登録済み:
+      #   secrets.CERTUM_USERNAME / CERTUM_OTP_URI, vars.CERTUM_KEY_ID
       - name: Sign executable
         uses: Rumia-Channel/windows-certum-signin@7309c42a695ddaf95cd705eaf95a4de8bbab2a0c
         with:
