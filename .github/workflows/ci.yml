@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          - os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libx11-dev pkg-config
+
+      # dial-core はプラットフォーム非依存、dial-linux のテストは Linux でだけ
+      # 意味を持つ。--workspace 全体の test は Windows 上で dial-linux、
+      # Linux 上で dial-win32 のリンクが通らないため使わない。
+      - name: Test dial-core
+        run: cargo test -p dial-core --locked
+
+      - name: Test dial-linux
+        if: runner.os == 'Linux'
+        run: cargo test -p dial-linux --locked
+
+      - name: Build release
+        run: cargo build --release --locked

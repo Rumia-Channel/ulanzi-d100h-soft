@@ -1,0 +1,56 @@
+name: Release
+
+# 署名は tag push (`v*`) と手動実行だけ。PR や通常の push では
+# 署名しない(Certum の月間署名回数制限と鍵保護のため)。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      # Rumia-Channel/windows-certum-signin @main (2026-12-06 時点の SHA 固定)。
+      # 更新するときは新しい SHA に差し替える。
+      # 必要な設定:
+      #   secrets.CERTUM_USERNAME  — SimplySign のログイン ID
+      #   secrets.CERTUM_OTP_URI   — TOTP seed を含む otpauth:// URI(最重要秘密)
+      #   vars.CERTUM_KEY_ID       — Code Signing 証明書の SHA-1 thumbprint
+      - name: Sign executable
+        uses: Rumia-Channel/windows-certum-signin@7309c42a695ddaf95cd705eaf95a4de8bbab2a0c
+        with:
+          certum-username: ${{ secrets.CERTUM_USERNAME }}
+          certum-otp-uri: ${{ secrets.CERTUM_OTP_URI }}
+          certum-key-id: ${{ vars.CERTUM_KEY_ID }}
+          signer: authenticode
+          files: target\release\ulanzi-d100h-soft.exe
+
+      - name: Upload signed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ulanzi-d100h-soft-windows-x64
+          path: target\release\ulanzi-d100h-soft.exe
+          retention-days: 30
+
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" `
+            --title "${{ github.ref_name }}" `
+            --generate-notes `
+            "target\release\ulanzi-d100h-soft.exe#ulanzi-d100h-soft.exe (Windows x64, signed)"
