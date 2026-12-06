@@ -235,7 +235,13 @@ dd { margin: 0; font-family: var(--mono); font-size: 13px; }
 
 #wheel {
   position: relative;
-  height: 30em;
+  /* Square-ish composition: strip on top, dial centre, side columns,
+     rotation chips at the bottom. Width follows the card but is capped
+     by the viewport height so the whole widget always fits on screen;
+     aspect-ratio keeps cqw/% geometry proportional at any size. */
+  width: min(100%, 70vh);
+  aspect-ratio: 1;
+  margin-inline: auto;
   container-type: inline-size;
 }
 #wheel-svg {
@@ -326,3 +332,11 @@ dd { margin: 0; font-family: var(--mono); font-size: 13px; }
 #wheel-horizontal + label { color: var(--muted); font-size: 12px; }
 #match-proc { flex: 1; font-family: var(--mono); }
 .prof-actions { margin-top: auto; display: flex; justify-content: flex-end; }
+/* Flexbox minimum-size trap: inputs/selects refuse to shrink below their
+   content width, which pushed "use fg" clean outside the inspector card.
+   Everything in a field row must be allowed to shrink. */
+.field > select, .field > input { min-width: 0; }
+#match-type { flex: 0 1 auto; max-width: 13em; }
+#match-proc { flex: 1 1 5em; }
+#use-fg { flex: none; }
+#act-type { flex: 0 1 auto; max-width: 12em; }

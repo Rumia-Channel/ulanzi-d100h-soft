@@ -140,6 +140,14 @@ export function flashSlot(id) {
 }
 
 /* ---------- inspector ---------- */
+function selectInput(id) {
+  selectedInput = id;
+  for (const [key, node] of Object.entries(slotEls)) {
+    node.classList.toggle("sel", key === id);
+  }
+  renderInspector();
+}
+
 export function renderProfilePage(idx) {
   const rules = sorted();
   currentProfile = idx;
