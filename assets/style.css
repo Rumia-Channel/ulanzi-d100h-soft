@@ -296,7 +296,7 @@ dd { margin: 0; font-family: var(--mono); font-size: 13px; }
 .slot[data-input="button_top_middle"] { border-radius: 0; }
 .slot[data-input="button_top_right"] { border-radius: 0 1.4em 1.4em 0; }
 .slot-side {
-  width: 9cqw; height: 26cqw;
+  width: 9cqw; height: 24cqw;
   border-radius: 1.4em;
   padding: 0;
   writing-mode: vertical-rl;
